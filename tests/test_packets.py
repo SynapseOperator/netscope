@@ -1,4 +1,5 @@
 import json
+import socket
 import struct
 
 import pytest
@@ -127,6 +128,34 @@ def test_endpoint_limit_and_same_address_counted_once(monkeypatch):
     assert sum(e["packets"] for e in report["endpoints"]) == 7
     assert sum(e["bytes"] for e in report["endpoints"]) == report["bytes"]
     assert packet_headers(parsed)["sport"] == 53
+
+
+def test_interface_status_denied_is_visible_before_and_during_capture(api, monkeypatch):
+    from types import SimpleNamespace
+
+    def denied():
+        raise packets.psutil.AccessDenied()
+
+    cap = api.app.state.capture
+    iface = SimpleNamespace(name="sample")
+    monkeypatch.setattr(Capture, "available", property(lambda self: True))
+    monkeypatch.setattr(packets.conf.ifaces, "values", lambda: [iface])
+    monkeypatch.setattr(packets.psutil, "net_if_stats", denied)
+    assert api.get("/capture/interfaces").status_code == 503
+    assert api.post("/capture/start", json={"interface": iface.name}).status_code == 503
+    assert cap.status()["state"] == "error" and cap.worker is None
+
+    # A connection can lose access after it opened successfully. Exercise the actual
+    # capture loop at its next link check without waiting two wall-clock seconds.
+    ticks = iter((10, 13))
+    monkeypatch.setattr(
+        packets, "time", SimpleNamespace(monotonic=lambda: next(ticks), time=lambda: 20)
+    )
+    cap.state, cap.interface = "running", iface.name
+    with socket.socket() as opened:
+        cap._listen(opened, check_link=True)
+        assert opened.fileno() == -1
+    assert cap.state == "error" and "权限" in cap.error and cap.ended_at == 20
 
 
 def test_persisted_only_session_metadata(tmp_path):
@@ -339,6 +368,47 @@ def test_true_capture_length_from_truncated_pcap(api):
     row = api.get("/capture/packets").json()[0]
     assert row["truncated"] and row["captured_length"] == short_length and row["length"] == len(raw)
     assert row["sport"] is None and row["kind"] == "network"
+
+
+def test_pcap_snapshot_length_can_exceed_scapys_read_size(api):
+    raw = bytes(frame(IP(src="192.0.2.1", dst="192.0.2.2") / UDP() / Raw(bytes(65507))))
+    pcap = bytearray(classic([]))
+    struct.pack_into("<I", pcap, 16, len(raw))
+    for length in (len(raw), len(raw) - 3):
+        pcap.extend(struct.pack("<IIII", 1000, 0, length, len(raw)) + raw[:length])
+    api.post("/capture/import", content=bytes(pcap)).raise_for_status()
+    short, full = api.get("/capture/packets").json()
+    assert (full["captured_length"], full["length"], full["truncated"]) == (len(raw), len(raw), False)
+    assert (short["captured_length"], short["length"], short["truncated"]) == (
+        len(raw) - 3,
+        len(raw),
+        True,
+    )
+
+
+def test_live_capture_counts_wire_length_from_driver(api):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    capture = api.app.state.capture
+    raw = bytes(frame(IP(src="192.0.2.1", dst="192.0.2.2") / UDP() / Raw(bytes(32))))
+    caplen, wirelen = len(raw) - 9, len(raw)
+
+    def receive():
+        capture.stop_event.set()
+        return Ether(raw[:caplen])
+
+    class SnapshotSocket(nullcontext):
+        pcap_fd = SimpleNamespace(
+            header=SimpleNamespace(contents=SimpleNamespace(len=wirelen, caplen=caplen))
+        )
+        select = staticmethod(lambda *args, **kwargs: True)
+        recv = staticmethod(receive)
+
+    capture._listen(SnapshotSocket(), check_link=False)
+    row = capture.data.rows[0]
+    assert (row["captured_length"], row["length"], row["truncated"]) == (caplen, wirelen, True)
+    assert capture.data.bytes == wirelen
 
 
 def test_uncertain_boundary_and_caps_are_not_fabricated(api, monkeypatch):

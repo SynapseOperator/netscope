@@ -50,6 +50,7 @@ export type Rule = {
 };
 export type Count = { name: string; packets: number; bytes: number };
 export type Capture = {
+  started_at: number | null;
   bpf: string | null;
   session_id: number | null;
   state: "idle" | "running" | "stopped" | "imported" | "error";

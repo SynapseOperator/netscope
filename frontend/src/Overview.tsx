@@ -138,6 +138,14 @@ export function AdapterPicker({ live }: { live: Live }) {
           }}
         >
           {!live.data?.selected && <option value="">选择网卡</option>}
+          {live.data?.selected &&
+            !live.data.interfaces.some(
+              (i) => i.name === live.data?.selected,
+            ) && (
+              <option value={live.data.selected} disabled>
+                {live.data.selected}（当前不可用）
+              </option>
+            )}
           {live.data?.interfaces.map((i) => (
             <option value={i.name} key={i.name}>
               {i.name}
@@ -222,8 +230,9 @@ export function Overview({
     });
   }
   const alerts = useResource<{ items: AlertRow[] }>("/alerts", 5000);
-  const down = rate(s?.rx_bps),
-    up = rate(s?.tx_bps),
+  const current = live.connected && m?.status === "collecting";
+  const down = rate(current ? s?.rx_bps : null),
+    up = rate(current ? s?.tx_bps : null),
     sum =
       s?.rx_bytes != null && s.tx_bytes != null
         ? bytes(s.rx_bytes + s.tx_bytes).split(" ")
@@ -246,7 +255,7 @@ export function Overview({
             icon={ArrowDownLeft}
             tone="blue"
             {...down}
-            detail="网卡接收 · 实时"
+            detail={current ? "网卡接收 · 实时" : "网卡接收 · 暂无实时读数"}
             values={range.map((p) => p.rx_bps)}
           />
           <Metric
@@ -254,7 +263,7 @@ export function Overview({
             icon={ArrowUpRight}
             tone="teal"
             {...up}
-            detail="网卡发送 · 实时"
+            detail={current ? "网卡发送 · 实时" : "网卡发送 · 暂无实时读数"}
             values={range.map((p) => p.tx_bps)}
           />
           <Metric

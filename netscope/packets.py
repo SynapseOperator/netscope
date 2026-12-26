@@ -79,7 +79,7 @@ def supports_bpf(factory):
     return False
 
 
-def packet_headers(packet, local_ips=None):
+def packet_headers(packet, local_ips=None, captured_length=None):
     # Walk from the outside in. An ICMP error may quote a different TCP/IP packet.
     layer = packet
     while not isinstance(layer, (IP, IPv6, ARP, NoPayload)):
@@ -181,7 +181,8 @@ def packet_headers(packet, local_ips=None):
         direction = (
             "local" if here and there else "outbound" if here else "inbound" if there else "other"
         )
-    captured_length = len(packet.original) if packet.original else len(packet)
+    if captured_length is None:
+        captured_length = len(packet.original) if packet.original else len(packet)
     wire_length = packet.wirelen if packet.wirelen is not None else captured_length
     return {
         "captured_length": captured_length,
@@ -210,8 +211,8 @@ class Observations:
         self.protocols = {}
         self.endpoints = {}
 
-    def add(self, packet):
-        row = packet_headers(packet, self.local_ips)
+    def add(self, packet, captured_length=None):
+        row = packet_headers(packet, self.local_ips, captured_length)
         key = flow_key(row)
         row["flow_id"] = flow_id(key)
         self.window.add(row, key)
@@ -260,7 +261,7 @@ def import_pcap(data):
         raise HTTPException(422, "不支持此 PCAP 版本或链路层类型。")
     ns_resolution = magic in {b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d"}
     fraction_limit = 1_000_000_000 if ns_resolution else 1_000_000
-    pos, records = 24, 0
+    pos, captured_lengths = 24, []
     while pos < len(data):
         if len(data) - pos < 16:
             raise HTTPException(422, "PCAP 记录头不完整。")
@@ -270,13 +271,15 @@ def import_pcap(data):
         pos += 16 + captured
         if pos > len(data) or captured > wire or captured > snaplen:
             raise HTTPException(422, "PCAP 记录长度无效或文件被截断。")
-        records += 1
-        if records > MAX_RECORDS:
+        captured_lengths.append(captured)
+        if len(captured_lengths) > MAX_RECORDS:
             raise HTTPException(413, "单次最多导入 10000 个报文。")
     observations = Observations()
     with PcapReader(BytesIO(data)) as reader:
-        for packet in reader:
-            observations.add(packet)
+        # The decoder may read only a prefix of a complete record. caplen describes
+        # the original capture, independently of how many bytes Scapy dissects.
+        for packet, captured in zip(reader, captured_lengths, strict=True):
+            observations.add(packet, captured_length=captured)
     return observations
 
 
@@ -362,6 +365,7 @@ class Capture:
                 "state": self.state,
                 "bpf": self.bpf,
                 "session_id": self.session_id,
+                "started_at": self.started_at if self.source is not None else None,
                 "source": self.source,
                 "interface": self.interface,
                 "available": self.available,
@@ -391,9 +395,16 @@ class Capture:
                     if sock.select([sock], remain=0.15):
                         packet = sock.recv()
                         if packet is not None:
+                            # Scapy's live libpcap socket returns the captured prefix;
+                            # the Npcap/libpcap record header also has the on-wire length.
+                            header = getattr(getattr(sock, "pcap_fd", None), "header", None)
+                            captured = None
+                            if header:
+                                record = header.contents
+                                captured, packet.wirelen = record.caplen, record.len
                             with self.lock:
-                                self.data.add(packet)
-        except (OSError, EOFError, Scapy_Exception, ValueError):
+                                self.data.add(packet, captured_length=captured)
+        except (OSError, psutil.Error, EOFError, Scapy_Exception, ValueError):
             with self.lock:
                 self.error, self.state = OPEN_ERROR, "error"
         finally:
@@ -447,7 +458,7 @@ class Capture:
                 with self.lock:
                     self.error, self.state = OPEN_ERROR, "error"
                 raise HTTPException(503, OPEN_ERROR) from None
-            except (OSError, RuntimeError, ValueError):
+            except (OSError, psutil.Error, RuntimeError, ValueError):
                 with self.lock:
                     self.error, self.state = OPEN_ERROR, "error"
                 raise HTTPException(503, OPEN_ERROR) from None
@@ -585,7 +596,10 @@ def status(request: Request):
 def interfaces(request: Request):
     if not request.app.state.capture.available:
         return []
-    links = psutil.net_if_stats()
+    try:
+        links = psutil.net_if_stats()
+    except (OSError, psutil.Error):
+        raise HTTPException(503, "无法读取网卡状态，请检查系统权限并重试。") from None
     result = [
         {
             "name": item.name,
@@ -699,11 +713,12 @@ def history(
     end: UtcQuery = None,
     interface: str | None = None,
     time_basis: Literal["session", "observed"] = "session",
+    end_exclusive: bool = False,
 ):
     if (
         start is not None
         and end is not None
-        and (end < start or end == start and time_basis == "observed")
+        and (end < start or end == start and (time_basis == "observed" or end_exclusive))
     ):
         raise HTTPException(422, "结束时间应晚于开始时间。")
     request.app.state.capture.prune_expired()
@@ -714,7 +729,8 @@ def history(
         if start is not None:
             query = query.where(sessions.c.started_at >= start)
         if end is not None:
-            query = query.where(sessions.c.started_at <= end)
+            stamp = sessions.c.started_at
+            query = query.where(stamp < end if end_exclusive else stamp <= end)
     with request.app.state.capture.engine.connect() as conn:
         return [
             dict(row)

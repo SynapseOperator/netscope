@@ -22,6 +22,8 @@ from .telemetry_store import (
     write_setting,
 )
 
+DB_WRITE_ERROR = "写入本地监测数据库失败，请检查数据库占用、数据目录和可用磁盘空间。"
+
 
 class AlertRule(BaseModel):
     enabled: bool = True
@@ -89,7 +91,7 @@ class Monitor:
         self.series = {}
         self.previous = {}
         self.previous_time = None
-        self.previous_up = {}
+        self.previous_up = set()
         self.error = ""
         self.buckets = {}
         self.last_flush = 0
@@ -130,7 +132,7 @@ class Monitor:
         try:
             self.ingest(interfaces, counters, time.time(), time.monotonic())
         except SQLAlchemyError:
-            self.error = "写入本地监测数据库失败，请检查数据目录和可用磁盘空间。"
+            self.error = DB_WRITE_ERROR
 
     def log(self, action, message):
         with self.engine.begin() as db:
@@ -139,38 +141,47 @@ class Monitor:
     def _incident(self, name, kind, ts, message, advice, observation=None):
         if (name, kind) in self.open_alerts:
             return
-        with self.engine.begin() as db:
-            db.execute(
-                alerts.insert().values(
-                    ts=ts,
-                    interface=name,
-                    kind=kind,
-                    message=message,
-                    advice=advice,
-                    observation=observation,
+        try:
+            with self.engine.begin() as db:
+                db.execute(
+                    alerts.insert().values(
+                        ts=ts,
+                        interface=name,
+                        kind=kind,
+                        message=message,
+                        advice=advice,
+                        observation=observation,
+                    )
                 )
-            )
-            db.execute(logs.insert().values(ts=ts, action="alert.open", message=message))
+                db.execute(logs.insert().values(ts=ts, action="alert.open", message=message))
+        except SQLAlchemyError:
+            self.error = DB_WRITE_ERROR
+            return
         self.open_alerts.add((name, kind))
 
     def _recover(self, name, kind, ts):
         if (name, kind) not in self.open_alerts:
             return
-        with self.engine.begin() as db:
-            close_alert(db, name, kind, ts, "recovered")
-            db.execute(
-                logs.insert().values(
-                    ts=ts,
-                    action="alert.recover",
-                    message=f"{name or '系统采集'} · {kind} 已恢复。",
+        try:
+            with self.engine.begin() as db:
+                close_alert(db, name, kind, ts, "recovered")
+                db.execute(
+                    logs.insert().values(
+                        ts=ts,
+                        action="alert.recover",
+                        message=f"{name or '系统采集'} · {kind} 已恢复。",
+                    )
                 )
-            )
+        except SQLAlchemyError:
+            self.error = DB_WRITE_ERROR
+            return
         self.open_alerts.remove((name, kind))
 
     def ingest(self, interfaces, counters, now, monotonic):
         elapsed = monotonic - self.previous_time if self.previous_time is not None else 0
         current = {}
         names = {i["name"] for i in interfaces}
+        self.error = ""
         self._recover("", "collector", now)
         if elapsed > 3:
             self._incident(
@@ -183,14 +194,22 @@ class Monitor:
             )
         elif elapsed > 0:
             self._recover("", "sample_gap", now)
-        self.error = ""
         if self.selected is None:
             self.selected = choose_interface(interfaces, counters)
-        for name in self.previous_up.keys() - names:
-            if self.previous_up[name]:
+        up_names = {i["name"] for i in interfaces if i["up"]}
+        for name in self.previous_up - up_names:
+            if name in names:
+                self._incident(
+                    name, "interface", now, f"{name} 已断开。", "检查接口是否禁用、物理链路或无线连接。"
+                )
+            else:
                 self._incident(
                     name, "interface", now, f"{name} 已从系统移除。", "检查网线、驱动或 VPN 状态。"
                 )
+            if (name, "interface") not in self.open_alerts:
+                # Retry this transition while offline if its transaction failed.
+                up_names.add(name)
+        self.previous_up = up_names
         for name in self.series.keys() - names:
             del self.series[name]
         for key, state in self.thresholds.items():
@@ -202,10 +221,6 @@ class Monitor:
             up = item["up"]
             if up:
                 self._recover(name, "interface", now)
-            elif self.previous_up.get(name):
-                self._incident(
-                    name, "interface", now, f"{name} 已断开。", "检查接口是否禁用、物理链路或无线连接。"
-                )
             record = counters.get(name)
             counts = None
             if record is not None:
@@ -275,7 +290,6 @@ class Monitor:
 
         self.interfaces = interfaces
         self.previous = current
-        self.previous_up = {i["name"]: i["up"] for i in interfaces}
         self.previous_time = monotonic
         if monotonic - self.last_flush >= 5:
             self.flush()
@@ -312,6 +326,9 @@ class Monitor:
                 )
             elif event == "recover":
                 self._recover(name, kind, now)
+            if event:
+                # Retry the transition on the next qualifying sample if SQLite was busy.
+                state.active = key in self.open_alerts
 
     def flush(self):
         save_buckets(self.engine, self.buckets)

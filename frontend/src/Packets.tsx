@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Cable, FileUp, Layers3, ListFilter, Play, Square } from "lucide-react";
 import {
   type Capture,
@@ -98,6 +98,18 @@ export function Packets() {
   );
   const c = capture.data,
     running = c?.state === "running";
+  const reloadPackets = packets.reload;
+  const session = c
+    ? c.source === "live"
+      ? "live:" + c.started_at
+      : String(c.session_id ?? c.state)
+    : "";
+  useEffect(() => {
+    setSelected(null);
+    setFilters("");
+    setCaption("");
+    reloadPackets();
+  }, [session, reloadPackets]);
   const selectedName =
     (running && c?.interface) || name || interfaces.data?.[0]?.name || "";
   const action = async (fn: () => Promise<unknown>) => {
@@ -345,7 +357,11 @@ export function Packets() {
             )}
           </div>
         </Panel>
-        <CaptureAnalysis key={revision} running={running} onDrill={drill} />
+        <CaptureAnalysis
+          key={session + ":" + revision}
+          running={running}
+          onDrill={drill}
+        />
         <div className="packet-grid" ref={list}>
           <Panel
             title="报文列表"

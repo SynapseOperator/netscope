@@ -93,9 +93,10 @@ const kindNames: Record<string, string> = {
 function localStamp(ts?: number) {
   if (ts == null) return "";
   const d = new Date(ts * 1000);
+  // datetime-local omits zero seconds. Match that format to retain the original UTC instant.
   return new Date(d.getTime() - d.getTimezoneOffset() * 60000)
     .toISOString()
-    .slice(0, 19);
+    .slice(0, d.getSeconds() === 0 ? 16 : 19);
 }
 function Timeline({
   buckets,

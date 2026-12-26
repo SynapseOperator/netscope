@@ -84,12 +84,12 @@ def prune(engine, now):
         db.execute(delete(alerts).where(alerts.c.recovered_at < cutoff))
 
 
-def history_query(start, end, interface):
+def history_query(start, end, interface, *, end_exclusive=False):
     query = select(
         minutes,
         (minutes.c.rx_bytes * 8.0 / minutes.c.seconds).label("rx_bps"),
         (minutes.c.tx_bytes * 8.0 / minutes.c.seconds).label("tx_bps"),
-    ).where(and_(minutes.c.ts >= start, minutes.c.ts <= end))
+    ).where(and_(minutes.c.ts >= start, minutes.c.ts < end if end_exclusive else minutes.c.ts <= end))
     if interface is not None:
         query = query.where(minutes.c.interface == interface)
     return query.order_by(minutes.c.ts.desc(), minutes.c.interface)

@@ -44,13 +44,13 @@ def get_connections():
     return connections()
 
 
-def ranged_query(start, end, interface):
+def ranged_query(start, end, interface, end_exclusive=False):
     end = end if end is not None else time.time()
     start = start if start is not None else end - 86400
-    if start > end:
+    if start > end or end_exclusive and start == end:
         raise HTTPException(422, "开始时间须早于结束时间。")
     # The first minute may partially overlap the requested interval.
-    return history_query(int(start // 60) * 60, end, interface)
+    return history_query(int(start // 60) * 60, end, interface, end_exclusive=end_exclusive)
 
 
 @router.get("/history")
@@ -59,8 +59,9 @@ def history(
     start: float | None = Query(None, ge=0, allow_inf_nan=False),
     end: float | None = Query(None, ge=0, allow_inf_nan=False),
     interface: str | None = None,
+    end_exclusive: bool = False,
 ):
-    query = ranged_query(start, end, interface)
+    query = ranged_query(start, end, interface, end_exclusive)
     with request.app.state.db.connect() as db:
         rows = db.execute(query.limit(5001)).mappings().all()
     return {"items": [dict(r) for r in rows[:5000]], "truncated": len(rows) > 5000}
@@ -72,8 +73,9 @@ def export_history(
     start: float | None = Query(None, ge=0, allow_inf_nan=False),
     end: float | None = Query(None, ge=0, allow_inf_nan=False),
     interface: str | None = None,
+    end_exclusive: bool = False,
 ):
-    query = ranged_query(start, end, interface)
+    query = ranged_query(start, end, interface, end_exclusive)
     engine = request.app.state.db
     request.app.state.monitor.log("history.export", "导出流量分钟汇总 CSV。")
 

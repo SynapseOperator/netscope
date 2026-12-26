@@ -23,7 +23,7 @@ def diagnosis(alert_id: int, request: Request):
         samples = []
         tests = []
         if iface:
-            samples = db.execute(history_query(start, end - 1, iface)).mappings().all()
+            samples = db.execute(history_query(start, end, iface, end_exclusive=True)).mappings().all()
             s = speed.results.c
             tests = (
                 db.execute(
@@ -50,7 +50,7 @@ def diagnosis(alert_id: int, request: Request):
                     alerts.c.interface.in_({iface, ""}),
                     alerts.c.kind.in_(("collector", "sample_gap", "interface", "counter")),
                     alerts.c.ts < end,
-                    or_(alerts.c.recovered_at.is_(None), alerts.c.recovered_at >= start),
+                    or_(alerts.c.recovered_at.is_(None), alerts.c.recovered_at > start),
                 )
                 .order_by(alerts.c.ts.desc())
                 .limit(10)
