@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,72 @@ from sqlalchemy import create_engine, select
 from netscope.monitor_api import router
 from netscope.telemetry import AlertRule, Monitor, ThresholdState, counter_delta
 from netscope.telemetry_store import alerts, minutes
+
+
+def test_locked_database_does_not_duplicate_traffic_or_lose_alert_transitions(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'busy.sqlite'}", connect_args={"timeout": 0.02})
+    collector = Monitor(engine)
+    collector.configure(AlertRule(rx_mbps=0.0001, tx_mbps=2, consecutive=1))
+    sample(collector, 120, 0)
+    with engine.connect() as writer:
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        sample(collector, 121, 20)
+        assert collector.snapshot()["status"] == "error"
+        writer.rollback()
+        sample(collector, 122, 40)
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        sample(collector, 123, 41)
+        writer.rollback()
+        sample(collector, 124, 42)
+    collector.flush()
+    assert collector.snapshot()["status"] == "collecting"
+    with engine.connect() as db:
+        row = db.execute(select(alerts)).one()
+        assert (row.kind, row.ts, row.recovered_at) == ("rx_rate", 122, 124)
+        bucket = db.execute(select(minutes)).one()
+        assert (bucket.rx_bytes, bucket.seconds) == (42, 4)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("present", [True, False], ids=["link-down", "removed"])
+def test_interface_outage_retries_after_a_busy_database(tmp_path, present):
+    engine = create_engine(f"sqlite:///{tmp_path / 'offline.sqlite'}", connect_args={"timeout": 0.02})
+    collector = Monitor(engine)
+    sample(collector, 120, 10)
+    with engine.connect() as writer:
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        sample(collector, 121, 10, present=present, up=False)
+        assert collector.snapshot()["status"] == "error"
+        writer.rollback()
+    sample(collector, 122, 10, present=present, up=False)
+    assert collector.snapshot()["status"] == "offline"
+    assert ("lab", "interface") in collector.open_alerts
+    sample(collector, 123, 10, present=present, up=False)
+    sample(collector, 124, 90)
+    assert collector.snapshot()["status"] == "warming"
+    with engine.connect() as db:
+        row = db.execute(select(alerts)).one()
+        assert (row.kind, row.interface, row.recovered_at) == ("interface", "lab", 124)
+    engine.dispose()
+
+
+def test_collector_recovers_when_read_failure_coincides_with_busy_database(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'busy.sqlite'}", connect_args={"timeout": 0.02})
+    collector = Monitor(engine)
+
+    def disconnected():
+        raise OSError("adapter unavailable")
+
+    with engine.connect() as writer, monkeypatch.context() as patch:
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        patch.setattr("netscope.telemetry.read_interfaces", disconnected)
+        asyncio.run(collector._sample())
+        assert collector.snapshot()["status"] == "error"
+        writer.rollback()
+    sample(collector, 120, 0)
+    sample(collector, 121, 10)
+    assert collector.snapshot()["status"] == "collecting"
+    engine.dispose()
 
 
 @pytest.fixture

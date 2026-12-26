@@ -127,6 +127,16 @@ def test_filtered_capture_limits_the_scope_of_a_diagnosis(bench):
     assert any("BPF" in note for note in result["limitations"])
 
 
+def test_interruption_recovered_at_windows_lower_bound_does_not_overlap(bench):
+    client, _, _, monitor = bench
+    monitor._incident("lab", "counter", 119, "计数器不可用", "检查接口")
+    monitor._recover("lab", "counter", 120)
+    monitor._incident("lab", "rx_rate", 181, "下载超限", "核查同期数据")
+    result = client.get("/alerts/2/diagnosis").json()
+    assert result["window"]["start"] == 120
+    assert result["interruptions"] == []
+
+
 def test_additive_migration_preserves_v1_alerts(tmp_path):
     db = create_engine(f"sqlite:///{tmp_path / 'older.db'}")
     with db.begin() as conn:

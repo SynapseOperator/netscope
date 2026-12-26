@@ -43,6 +43,29 @@ def test_real_loopback_exchange(peer, tmp_path):
     reopened.dispose()
 
 
+def test_committed_measurement_stays_complete_if_audit_write_fails(peer, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'audit.db'}")
+    with engine.begin() as db:
+        db.exec_driver_sql("CREATE TABLE audit (action TEXT)")
+        db.exec_driver_sql(
+            "CREATE TRIGGER reject_audit BEFORE INSERT ON audit BEGIN "
+            "SELECT RAISE(ABORT, 'audit unavailable'); END"
+        )
+
+    def log(action, _message):
+        with engine.begin() as db:
+            db.exec_driver_sql("INSERT INTO audit VALUES (?)", (action,))
+
+    test = SpeedTest(engine, log)
+    asyncio.run(test.measure(peer, "fixture-pairing-key"))
+    with engine.connect() as db:
+        saved = db.execute(select(results)).mappings().one()
+    assert test.state["phase"] == "complete" and test.state["progress"] == 100
+    assert test.state["result"]["at"] == saved["at"]
+    assert "操作日志" in test.state["error"]
+    engine.dispose()
+
+
 def test_sustained_times_out_without_saving_partial_data(peer, monkeypatch, tmp_path):
     original_get = peer_module.PeerHandler.do_GET
     monkeypatch.setattr(peer_module, "DEADLINE", 0.3)
@@ -233,4 +256,29 @@ def test_cancel_and_older_peer_preserve_quick_mode(peer, monkeypatch, tmp_path):
     asyncio.run(test.measure(peer, "fixture-pairing-key", "quick"))
     assert test.state["phase"] == "complete"
     assert test.state["result"]["loaded_latency_ms"] is None
+    engine.dispose()
+
+
+def test_cancellation_finishing_does_not_mark_the_next_measurement_cancelled(peer, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'restart.db'}")
+    test = SpeedTest(engine, lambda *_: None)
+
+    async def cancel_then_restart():
+        test.start(peer, "fixture-pairing-key")
+        first = test.task
+
+        async def restart():
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            test.start(peer, "fixture-pairing-key")
+
+        next_run = asyncio.create_task(restart())
+        await asyncio.sleep(0)
+        await test.close()
+        await next_run
+        assert test.state["running"] and test.state["phase"] != "cancelled"
+        await test.task
+        assert test.state["phase"] == "complete"
+
+    asyncio.run(cancel_then_restart())
     engine.dispose()

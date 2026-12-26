@@ -79,23 +79,21 @@ export function Reports({ live, dark }: { live: Live; dark: boolean }) {
     [chosen, setChosen] = useState<number | null>(null);
   const from = filter.start,
     to = filter.end;
-  const q = new URLSearchParams({
+  const bounds = new URLSearchParams({
     start: String(from),
-    end: String(to - 0.001),
+    end: String(to),
+    end_exclusive: "true",
   });
+  const q = new URLSearchParams(bounds);
   if (filter.iface) q.set("interface", filter.iface);
   const hist = useResource<{ items: Aggregate[]; truncated: boolean }>(
     tab === "traffic" ? "/history?" + q : null,
   );
   const sessions = useResource<Session[]>(
-    tab === "captures"
-      ? "/capture/history?start=" + from + "&end=" + (to - 0.001)
-      : null,
+    tab === "captures" ? "/capture/history?" + q : null,
   );
   const speeds = useResource<TestResult[]>(
-    tab === "speed"
-      ? "/speed/history?start=" + from + "&end=" + (to - 0.001)
-      : null,
+    tab === "speed" ? "/speed/history?" + bounds : null,
   );
   const recorded = sessions.data?.filter(
     (s) => !filter.iface || s.interface === filter.iface,

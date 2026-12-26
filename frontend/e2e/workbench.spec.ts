@@ -111,7 +111,11 @@ test('selected capture flow filters real decoded rows and persists a historical 
   await expect(page.getByRole('button',{name:'查看报文 1'})).toHaveCount(0)
   await page.getByRole('button',{name:'查看报文 2'}).click()
   await expect(page.getByText('UDP 首部',{exact:true})).toBeVisible()
+  const history = page.waitForRequest(req => new URL(req.url()).pathname === '/api/capture/history')
   await page.goto('/#history?tab=captures&start=1700000000&end=1700000001')
+  const historyParams = new URL((await history).url()).searchParams
+  expect(historyParams.get('end')).toBe('1700000001')
+  expect(historyParams.get('end_exclusive')).toBe('true')
   await expect(page.getByRole('heading',{name:'历史报文分析'})).toBeVisible()
   await page.getByRole('button',{name:'IP 端点',exact:true}).click()
   const endpoint = page.waitForResponse(r => new URL(r.url()).pathname === '/api/capture/analysis' &&
@@ -183,4 +187,63 @@ test('an alert explains missing evidence and links to its interface and time ran
   expect(Object.fromEntries(params)).toEqual({
     tab: 'captures', start: String(window.start), end: String(window.end), interface: window.interface,
   })
+})
+
+test.describe('capture filters across a daylight saving change', () => {
+  test.use({timezoneId: 'America/New_York'})
+
+  test('changing protocol preserves the second 01:30 and fractional UTC bounds', async ({page}) => {
+    await session(page)
+    const start = '1793514600.125'
+    const end = '1793514780.625'
+    await page.goto('/#history?tab=captures&start=' + start + '&end=' + end)
+    await expect(page.getByLabel('分析开始时间')).toHaveValue('2026-11-01T01:30')
+    await page.getByLabel('分析协议').selectOption('UDP')
+    const filtered = page.waitForRequest(req => {
+      const url = new URL(req.url())
+      return url.pathname === '/api/capture/analysis' && url.searchParams.get('protocol') === 'UDP'
+    }, {timeout: 8000})
+    await page.getByRole('button', {name: '应用分析筛选'}).click()
+    const query = new URL((await filtered).url()).searchParams
+    expect(query.get('start')).toBe(start)
+    expect(query.get('end')).toBe(end)
+    await expect(page.getByText('所选时段超出了报告时间范围。')).toHaveCount(0)
+  })
+})
+
+test('a new capture imported in another tab replaces stale packet details', async ({page, context}) => {
+  await session(page)
+  await page.goto('/#packets')
+  await page.locator('input[type=file]').setInputFiles({name:'first.pcap',mimeType:'application/octet-stream',buffer:syntheticCapture})
+  await page.getByRole('button',{name:'查看报文 2'}).click()
+  await expect(page.getByText('UDP 首部',{exact:true})).toBeVisible()
+  const other = await context.newPage()
+  await other.goto('/#packets')
+  await other.locator('input[type=file]').setInputFiles({name:'second.pcap',mimeType:'application/octet-stream',buffer:syntheticCapture.subarray(0,94)})
+  await expect(other.getByRole('button',{name:'查看报文 2'})).toHaveCount(0)
+  await expect(page.getByRole('button',{name:'查看报文 2'})).toHaveCount(0,{timeout:8000})
+  await expect(page.getByText('UDP 首部',{exact:true})).toHaveCount(0)
+  await expect(page.getByText('查看全部报文',{exact:true})).toHaveCount(0)
+})
+
+test('rapid externally replaced live capture clears selected packet', async ({page}) => {
+  await session(page)
+  let startedAt = 10
+  const capture = {
+    state: 'running', source: 'live', interface: 'fixture', available: true, error: null,
+    driver_note: null, capacity: 500, total: 1, bytes: 54, protocols: [], endpoints: [],
+    session_id: null, bpf: null,
+  }
+  const packet = {
+    id: 1, network: 'IPv4', protocol: 'UDP', src: '192.0.2.1', dst: '192.0.2.2',
+    sport: 1000, dport: 2000, length: 54, direction: 'unknown', timestamp: 1700000000,
+    headers: {UDP: {'Source port': 1000}},
+  }
+  await page.route('**/api/capture', route => route.fulfill({json: {...capture, started_at: startedAt}}))
+  await page.route('**/api/capture/packets?**', route => route.fulfill({json: [packet]}))
+  await page.goto('/#packets')
+  await page.getByRole('button', {name: '查看报文 1'}).click()
+  await expect(page.getByText('UDP 首部', {exact:true})).toBeVisible()
+  startedAt = 20
+  await expect(page.getByText('UDP 首部', {exact:true})).toHaveCount(0, {timeout: 8000})
 })

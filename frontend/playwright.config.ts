@@ -15,7 +15,7 @@ export default defineConfig({
   workers: 1,
   use: {baseURL: 'http://127.0.0.1:18765', viewport: {width: 1440, height: 900}},
   webServer: [
-    {command: python + ' -m uvicorn netscope.main:app --host 127.0.0.1 --port 18765 --no-access-log',
+    {command: python + ' -c "from netscope.__main__ import main; main(18765)"',
       cwd: root, url: 'http://127.0.0.1:18765/', timeout: 45_000, env: {NETSCOPE_DB: join(tmp, 'test.db')}},
     {command: python + ' -m netscope.peer --port 18766', cwd: root, port: 18766,
       env: {NETSCOPE_PEER_TOKEN: process.env.NETSCOPE_E2E_KEY}},

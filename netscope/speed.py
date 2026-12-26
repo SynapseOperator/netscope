@@ -181,12 +181,13 @@ class SpeedTest:
 
     async def close(self):
         if self.task and not self.task.done():
+            state = self.state
             self.task.cancel()
             with suppress(asyncio.CancelledError):
                 await self.task
-            if self.state["running"]:
+            if state["running"]:
                 # A task cancelled before entering measure has no finally block yet.
-                self.state.update(running=False, phase="cancelled")
+                state.update(running=False, phase="cancelled")
 
     async def exchange(self, client, key, path, size, method="GET", progress_span=(20, 58)):
         start_progress, end_progress = progress_span
@@ -429,7 +430,10 @@ class SpeedTest:
                     )
                 )
             self.state.update(phase="complete", progress=100, result=row)
-            self.log("speed.complete", "已完成配对端点双向测速")
+            try:
+                self.log("speed.complete", "已完成配对端点双向测速")
+            except SQLAlchemyError:
+                self.state["error"] = "测速结果已保存，但操作日志未能写入。"
         except asyncio.CancelledError:
             self.state.update(phase="cancelled", result=None, error=None)
             with suppress(SQLAlchemyError):
@@ -480,14 +484,15 @@ def history(
     request: Request,
     start: float | None = Query(None, ge=0, allow_inf_nan=False),
     end: float | None = Query(None, ge=0, allow_inf_nan=False),
+    end_exclusive: bool = False,
 ):
-    if start is not None and end is not None and start > end:
+    if start is not None and end is not None and (start > end or end_exclusive and start == end):
         raise HTTPException(422, "开始时间须早于结束时间")
     query = select(results)
     if start is not None:
         query = query.where(results.c.at >= start)
     if end is not None:
-        query = query.where(results.c.at <= end)
+        query = query.where(results.c.at < end if end_exclusive else results.c.at <= end)
     limit = 100 if start is None and end is None else 500
     with request.app.state.db.connect() as db:
         return [
